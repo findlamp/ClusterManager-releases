@@ -44,6 +44,41 @@ cm-node --rank=1 --world-size=2 --master=10.0.0.1
 
 Open **ClusterManager.app** on macOS and attach to the seed address (`10.0.0.1:50351`) — all nodes are discovered automatically.
 
+### Auto-Start Training on Boot (`--auto-run-file` / `--auto-run`)
+
+For unattended / Kubernetes / Slurm launches, `cm-node` can automatically create a Task Group and execute a training script once all `WORLD_SIZE` nodes have registered:
+
+```bash
+# Run the same command on every node (with RANK, WORLD_SIZE, MASTER_ADDR set):
+cm-node \
+  --auto-group=train-group \
+  --auto-run-file=/path/to/train.sh
+```
+
+Or pass an inline command or environment variables, with optional batch auto-exit after all workers finish:
+
+```bash
+# Single-node or multi-node batch job that exits cleanly when training finishes
+CM_AUTO_GROUP=train-group \
+CM_AUTO_RUN_FILE=/path/to/train.sh \
+CM_AUTO_EXIT=true \
+  cm-node
+```
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `--auto-group <id>` | `CM_AUTO_GROUP` | `auto-group` | Task Group ID to create automatically on startup |
+| `--auto-run <cmd>` | `CM_AUTO_RUN` | *(empty)* | Inline shell command to run once all workers are ready (takes precedence over `--auto-run-file`) |
+| `--auto-run-file <path>` | `CM_AUTO_RUN_FILE` | *(empty)* | Path to a shell script read by rank 0 and dispatched to every node in the group |
+| `--auto-run-timeout-secs <n>` | `CM_AUTO_RUN_TIMEOUT_SECS` | `300` | Timeout waiting for cluster registration, Raft election, and worker readiness |
+| `--auto-exit` | `CM_AUTO_EXIT` | `false` | Shut down `cm-node` automatically once all workers finish (keep `false` to inspect logs/re-run in the UI) |
+| `--auto-exit-grace-secs <n>` | `CM_AUTO_EXIT_GRACE_SECS` | `5` | Grace period before exiting under `--auto-exit` for final log/metric flush |
+
+> **Notes:**
+> - When all auto-start flags are omitted, `cm-node` behaves normally and waits for manual group creation in the UI.
+> - In multi-node clusters, rank 0 orchestrates group creation and reads `--auto-run-file`, then broadcasts the script via Raft to all nodes. You can pass the exact same flags on every node (required on all nodes if `--auto-exit` is enabled so followers also exit cleanly after completion).
+> - If you protect nodes with `--token <secret>` / `CM_NODE_TOKEN`, pass the same token on all nodes and when attaching in ClusterManager.app.
+
 ## Training Script Example (Breakpoint + Performance Monitor)
 
 ```python
