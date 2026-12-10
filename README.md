@@ -8,7 +8,7 @@ Download the latest binaries from **[Releases](https://github.com/findlamp/Clust
 
 ### 1. macOS Client (Apple Silicon)
 
-Download `ClusterManager-0.2.13-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
+Download `ClusterManager-0.2.14-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
 
 ```bash
 xattr -cr /Applications/ClusterManager.app
@@ -17,7 +17,7 @@ xattr -cr /Applications/ClusterManager.app
 ### 2. Linux Server (`x86_64`, Python 3.8+)
 
 ```bash
-pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.13/clustermanager-0.2.13-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.14/clustermanager-0.2.14-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ## Quick Start
@@ -99,6 +99,14 @@ for step, batch in enumerate(loader):
     monitor.flush(step, enable=(step % 10 == 0), metadata={"loss": float(loss)})
     dbg.breakpoint("after-step")
 ```
+
+## Multi-Node Clock Sync & Trace Alignment
+
+Multi-node GPU clusters often exhibit tens to hundreds of milliseconds of OS wall-clock skew across hosts, causing PerfMonitor bars and merged Perfetto traces to stagger across nodes. ClusterManager compensates for this automatically without modifying OS clocks:
+
+- **Intra-Cluster LAN Clock Calibration (`< 0.25 ms`)**: The seed `cm-node` measures each peer's clock offset over the cluster LAN via 4-timestamp `ClockPing` sampling (auto-refreshed every 5 minutes; also triggerable manually under **Cluster Settings → Clock Sync**).
+- **PerfMonitor (`Auto | Step | Raw`)**: Defaults to `Auto` — uses LAN NTP offsets when cluster nodes run `v0.2.14+`, and automatically falls back to **Per-Node Step-Barrier Median Alignment** on older `cm-node` clusters (aligning running jobs with zero restarts while preserving intra-node GPU ordering and single-step stragglers).
+- **Perfetto (`Align Clocks`)**: Automatically shifts multi-node trace timestamps during both local merge and remote Plan C viewing (toggleable in the Perfetto toolbar).
 
 ## MCP Server (Antigravity / Codex / Gemini CLI)
 
