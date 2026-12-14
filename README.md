@@ -8,7 +8,7 @@ Download the latest binaries from **[Releases](https://github.com/findlamp/Clust
 
 ### 1. macOS Client (Apple Silicon)
 
-Download `ClusterManager-0.2.14-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
+Download `ClusterManager-0.2.15-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
 
 ```bash
 xattr -cr /Applications/ClusterManager.app
@@ -43,6 +43,13 @@ cm-node --rank=1 --world-size=2 --master=10.0.0.1
 ```
 
 Open **ClusterManager.app** on macOS and attach to the seed address (`10.0.0.1:50351`) — all nodes are discovered automatically.
+
+### Zero-SSH Security Zone / Single-Port Gateway Mode
+
+If your training cluster runs inside an isolated security zone without SSH access:
+- Start every node with `--exec-mode=local` (native local PTY, no `sshd` required inside containers).
+- Forward **one** external endpoint (L4 TCP `gateway-host:port` or L7 HTTPS `https://gateway.example.com`) to Seed `node-0`'s gRPC port.
+- In **ClusterManager.app → Attach Cluster**, choose **Jump server: Direct**, enter the forwarded gateway address as the Seed (plus `--token` if enabled), and click **Attach** — ClusterManager automatically detects the forwarded `Gateway URL` and multiplexes all nodes over that single gRPC channel.
 
 ### Auto-Start Training on Boot (`--auto-run-file` / `--auto-run`)
 
