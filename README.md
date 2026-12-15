@@ -8,7 +8,7 @@ Download the latest binaries from **[Releases](https://github.com/findlamp/Clust
 
 ### 1. macOS Client (Apple Silicon)
 
-Download `ClusterManager-0.2.15-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
+Download `ClusterManager-0.2.16-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
 
 ```bash
 xattr -cr /Applications/ClusterManager.app
@@ -17,7 +17,7 @@ xattr -cr /Applications/ClusterManager.app
 ### 2. Linux Server (`x86_64`, Python 3.8+)
 
 ```bash
-pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.14/clustermanager-0.2.14-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.16/clustermanager-0.2.16-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ## Quick Start
@@ -105,6 +105,67 @@ for step, batch in enumerate(loader):
 
     monitor.flush(step, enable=(step % 10 == 0), metadata={"loss": float(loss)})
     dbg.breakpoint("after-step")
+```
+
+## Training Guard (Fail-Fast, Auto-Restart) & Pure-RAM Checkpoints
+
+Under **Debug Panel**, two new tabs provide cluster-side fault tolerance and fast in-memory checkpointing (100% pure Rust host-RAM storage, zero `pickle`, zero SSD spillover):
+
+- **Training Guard** (runs on each group's Raft Leader 24/7):
+  - **Fail-Fast Cleanup** (`--fail-fast` / `CM_FAIL_FAST`): kills lingering GPU workers via Raft `KillToIdle` when any rank exits non-zero, disconnects past `--disconnect-grace-secs` (default `60`), or all running ranks stay silent past `--hang-timeout-secs` (default `600`, automatically paused while stopped at a debugger breakpoint).
+  - **Controlled Auto-Restart** (`--max-restarts` / `CM_MAX_RESTARTS`): runs `Cleaning → Healing → Cooldown → Restart`, injecting `CM_RESTART_COUNT`, `CM_LAST_FAIL_REASON`, and `CM_RECOVERED_STEP`.
+- **Pure-RAM Checkpoints (`cm_sdk.ckpt`)**:
+  - Stores **any arbitrary nested dict/list/tuple containing any tensors** (model weights, optimizer states with `int` keys, schedulers, RNG, `DTensor` shards, `bfloat16`/`fp8`, bytes) in `cm-node` host RAM via lazily allocated `/dev/shm` double-buffer pipes (`CM_CKPT_SOCK`).
+  - **Ring Buddy Async Replication** (`--ckpt-max-buddy=1`, `--ckpt-buddy-stride=1`, `--ckpt-max-ram-gb=0` auto 40% host RAM ceiling): unique shards (`replica_size == 1`) are streamed asynchronously in the background to `(rank + stride) % world_size` so a single-node reboot heals directly from surviving peers' RAM (auto via Guard or one-click **Heal** in UI).
+  - **Debug-Gated Breakpoint Load**: in **Debug Panel → RAM Checkpoints**, the `Load` and `Save` buttons unlock only when the top toolbar **Debug** toggle is lit.
+
+### Runtime Integration Example (Pre-BOS Stop → RAM Recovery → BOS Fallback)
+
+```python
+import os
+import torch
+import torch.distributed as dist
+from cm_sdk import dbg
+from cm_sdk.ckpt import TorchDistributedCkptClient
+
+dbg.init(enabled=os.environ.get("CM_DBG_ENABLED", "0") == "1")
+ckpt = TorchDistributedCkptClient(max_major_ckpt=2, max_minor_ckpt=5, buddy_replication="auto")
+
+def build_state():
+    return {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+
+def all_ranks_have_step(local_step: int | None) -> int:
+    val = -1 if local_step is None else int(local_step)
+    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+        return val
+    dev = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+    t = torch.tensor([val], dtype=torch.int64, device=dev)
+    dist.all_reduce(t, op=dist.ReduceOp.MIN)
+    return int(t.item())
+
+# 1. Right before BOS / PFS checkpoint loading
+restored_step = None
+if ckpt.is_available():
+    msg = dbg.breakpoint("before_bos_load")  # no-op when Debug button is OFF
+    req_step = msg["data"].get("step") if isinstance(msg, dict) and msg.get("type") == "load_item" else None
+    common = all_ranks_have_step(req_step if req_step is not None else ckpt.latest_train_step("train_state"))
+    if common >= 0:
+        restored_step = ckpt.load_train_checkpoint("train_state", common, build_state(), strict=True)
+
+if restored_step is None:
+    restored_step = load_latest_from_bos_or_pfs(model, optimizer)
+
+# 2. Training loop: periodic RAM save + live Debug rollback
+for step in range(restored_step + 1, max_steps):
+    train_one_step(...)
+    if ckpt.is_available() and step % save_ram_every == 0:
+        ckpt.store_minor_checkpoint("train_state", step, build_state())
+    msg = dbg.breakpoint("train_step")
+    if isinstance(msg, dict) and ckpt.is_available():
+        if msg.get("type") == "load_item":
+            step = ckpt.load_train_checkpoint(msg["data"]["name"], msg["data"]["step"], build_state(), strict=True)
+        elif msg.get("type") == "save":
+            ckpt.store_minor_checkpoint("train_state", step, build_state())
 ```
 
 ## Multi-Node Clock Sync & Trace Alignment

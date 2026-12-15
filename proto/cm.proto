@@ -70,6 +70,20 @@ service ClusterNode {
   rpc PushSystemTelemetry(PushSystemTelemetryRequest) returns (PushSystemTelemetryReply);
   rpc QueryGroupSystemTelemetry(QueryGroupSystemTelemetryRequest) returns (QueryGroupSystemTelemetryReply);
   rpc CheckGroupReadiness(CheckGroupReadinessRequest) returns (CheckGroupReadinessReply);
+
+  // Cluster-side Fail-Fast & Auto-Restart Guard Watchdog (runs on Raft Leader).
+  rpc GetGroupGuardStatus(GetGroupGuardStatusRequest) returns (GroupGuardStatus);
+  rpc SetGroupGuardPolicy(SetGroupGuardPolicyRequest) returns (GroupGuardStatus);
+  rpc CancelGroupGuardRestart(CancelGroupGuardRestartRequest) returns (GroupGuardStatus);
+
+  // Pure-Rust In-Memory Checkpoint Cache (double-buffered /dev/shm transfer -> host RAM)
+  // + Ring Buddy Peer Replication & Single-Node Restart Self-Healing.
+  rpc ListNodeCheckpoints(ListNodeCheckpointsRequest) returns (ListNodeCheckpointsReply);
+  rpc ClearNodeCheckpoints(ClearNodeCheckpointsRequest) returns (ClearNodeCheckpointsReply);
+  rpc PushCheckpointReplica(stream CheckpointStreamChunk) returns (PushCheckpointReplicaReply);
+  rpc StreamCheckpointData(StreamCheckpointRequest) returns (stream CheckpointStreamChunk);
+  rpc PullCheckpointFromPeer(PullCheckpointFromPeerRequest) returns (PullCheckpointFromPeerReply);
+  rpc HealGroupCheckpoints(HealGroupCheckpointsRequest) returns (HealGroupCheckpointsReply);
 }
 
 // ---------------------------------------------------------------------------
@@ -176,6 +190,7 @@ message GroupSummary {
   RaftRole raft_role = 2;
   PeerInfo leader = 3;
   GroupCoarseStatus coarse_status = 4;
+  GroupGuardStatus guard_status = 5;
 }
 
 message ScanGroupsReply {
@@ -910,4 +925,186 @@ message MeasureClusterClocksReply {
   string reference_url = 2;
   int64 measured_at_ms = 3;
   repeated NodeClockOffsetItem nodes = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Cluster-Side Fail-Fast & Auto-Restart Guard Watchdog
+// ---------------------------------------------------------------------------
+
+message GroupGuardPolicy {
+  bool fail_fast_enabled = 1;
+  bool auto_restart_enabled = 2;
+  uint32 max_restarts = 3;
+  uint32 cooldown_secs = 4;
+  // 0 disables hang detection.
+  uint32 hang_timeout_secs = 5;
+  uint32 disconnect_grace_secs = 6;
+  // Consecutive healthy run seconds required before resetting restart_count to 0 (default 1800).
+  uint32 stable_reset_secs = 7;
+}
+
+message GroupGuardEvent {
+  int64 ts_ms = 1;
+  string trigger = 2;
+  string action = 3;
+  uint32 restart_attempt = 4;
+  string launch_id = 5;
+}
+
+message GroupGuardStatus {
+  string group_id = 1;
+  GroupGuardPolicy policy = 2;
+  // "disabled" | "armed" | "watching" | "cleaning" | "cooldown" | "halted" | "paused_manual"
+  string state = 3;
+  uint32 restart_count = 4;
+  uint32 cooldown_remaining_secs = 5;
+  string last_trigger = 6;
+  int64 last_trigger_ms = 7;
+  repeated GroupGuardEvent events = 8;
+}
+
+message GetGroupGuardStatusRequest {
+  string group_id = 1;
+}
+
+message SetGroupGuardPolicyRequest {
+  string group_id = 1;
+  GroupGuardPolicy policy = 2;
+}
+
+message CancelGroupGuardRestartRequest {
+  string group_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust In-Memory Checkpoint Cache (SHM Double-Buffer -> Host RAM)
+// ---------------------------------------------------------------------------
+
+message NodeCheckpointItem {
+  string key = 1;
+  // "major" | "minor" | "fixed"
+  string ckpt_type = 2;
+  string model_key = 3;
+  int64 step = 4;
+  bool has_step = 5;
+  uint32 rank = 6;
+  uint64 size_bytes = 7;
+  uint32 tensor_count = 8;
+  int64 updated_at_ms = 9;
+  // Sharding & ring buddy metadata for safe single-node restart recovery.
+  string shard_id = 10;
+  uint32 replica_size = 11;
+  // "primary" | "buddy"
+  string role = 12;
+  uint32 source_rank = 13;
+  string checksum = 14;
+  string group_id = 15;
+}
+
+message ListNodeCheckpointsRequest {}
+
+message ListNodeCheckpointsReply {
+  string node_uid = 1;
+  uint64 total_bytes = 2;
+  uint64 shm_slot_bytes = 3;
+  uint32 active_shm_slots = 4;
+  repeated NodeCheckpointItem items = 5;
+  uint64 primary_bytes = 6;
+  uint64 buddy_bytes = 7;
+  uint64 max_ram_bytes = 8;
+}
+
+message ClearNodeCheckpointsRequest {
+  // If empty, clear all cached checkpoints on this node; otherwise delete only listed keys.
+  repeated string keys = 1;
+}
+
+message ClearNodeCheckpointsReply {
+  uint32 removed_count = 1;
+  uint64 freed_bytes = 2;
+}
+
+message CheckpointStreamHeader {
+  string key = 1;
+  string ckpt_type = 2;
+  string model_key = 3;
+  int64 step = 4;
+  bool has_step = 5;
+  uint32 rank = 6;
+  uint32 source_rank = 7;
+  string shard_id = 8;
+  uint32 replica_size = 9;
+  string role = 10;
+  uint64 total_bytes = 11;
+  uint32 tensor_count = 12;
+  string manifest_json = 13;
+  string checksum = 14;
+  string group_id = 15;
+}
+
+message CheckpointStreamChunk {
+  // Present on the first frame of a stream.
+  CheckpointStreamHeader header = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool is_last = 4;
+}
+
+message PushCheckpointReplicaReply {
+  bool ok = 1;
+  string key = 2;
+  uint64 size_bytes = 3;
+  bool reused_buffer = 4;
+  string error = 5;
+}
+
+message StreamCheckpointRequest {
+  string key = 1;
+}
+
+message PullCheckpointFromPeerRequest {
+  string peer_url = 1;
+  string source_key = 2;
+  // Target primary key on this node (defaults to source_key if empty, or rewritten for local rank).
+  string target_key = 3;
+  uint32 target_rank = 4;
+}
+
+message PullCheckpointFromPeerReply {
+  bool ok = 1;
+  string target_key = 2;
+  uint64 size_bytes = 3;
+  string checksum = 4;
+  string error = 5;
+}
+
+message HealGroupCheckpointsRequest {
+  string group_id = 1;
+  // Optional filters; empty/unset means heal every model_key at its max common recoverable step.
+  string model_key = 2;
+  int64 target_step = 3;
+  bool has_target_step = 4;
+}
+
+message HealedRankItem {
+  string model_key = 1;
+  int64 step = 2;
+  uint32 target_rank = 3;
+  string target_node_uid = 4;
+  string source_node_uid = 5;
+  string source_role = 6;
+  uint64 size_bytes = 7;
+  bool ok = 8;
+  string error = 9;
+}
+
+message HealGroupCheckpointsReply {
+  bool ok = 1;
+  string group_id = 2;
+  int64 recovered_step = 3;
+  bool has_recovered_step = 4;
+  uint32 healed_count = 5;
+  uint64 bytes_transferred = 6;
+  repeated HealedRankItem items = 7;
+  string message = 8;
 }
