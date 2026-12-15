@@ -165,8 +165,14 @@ for step in range(restored_step + 1, max_steps):
         if msg.get("type") == "load_item":
             step = ckpt.load_train_checkpoint(msg["data"]["name"], msg["data"]["step"], build_state(), strict=True)
         elif msg.get("type") == "save":
-            ckpt.store_minor_checkpoint("train_state", step, build_state())
+            # Save as `major` so manual UI snapshots are not evicted by periodic rolling `minor` saves
+            ckpt.store_major_checkpoint("train_state", step, build_state())
 ```
+
+**Pause & Save at Any Arbitrary Step:**
+1. Click the toolbar **Debug toggle (bug icon)** mid-training — Rank 0 broadcasts the state so every rank pauses in lockstep on the exact same `step`.
+2. Open **Debug Panel → RAM Checkpoints** and click **`Save`** (unlocked while Debug is active) — all ranks receive `{"type": "save", "data": None}` and save a `major` snapshot into host RAM (and optionally to BOS/PFS).
+3. Turn the **Debug toggle** off to release all ranks and continue full-speed training; any saved step can be hot-loaded later via **`Load`** when Debug is active.
 
 ## Multi-Node Clock Sync & Trace Alignment
 
