@@ -80,6 +80,7 @@ service ClusterNode {
   // + Ring Buddy Peer Replication & Single-Node Restart Self-Healing.
   rpc ListNodeCheckpoints(ListNodeCheckpointsRequest) returns (ListNodeCheckpointsReply);
   rpc ClearNodeCheckpoints(ClearNodeCheckpointsRequest) returns (ClearNodeCheckpointsReply);
+  rpc SetNodeCkptPolicy(SetNodeCkptPolicyRequest) returns (SetNodeCkptPolicyReply);
   rpc PushCheckpointReplica(stream CheckpointStreamChunk) returns (PushCheckpointReplicaReply);
   rpc StreamCheckpointData(StreamCheckpointRequest) returns (stream CheckpointStreamChunk);
   rpc PullCheckpointFromPeer(PullCheckpointFromPeerRequest) returns (PullCheckpointFromPeerReply);
@@ -1001,6 +1002,35 @@ message NodeCheckpointItem {
   string group_id = 15;
 }
 
+message NodeCkptPolicy {
+  // Master toggle for dynamic training checkpoints (major/minor).
+  bool enabled = 1;
+  // Master toggle for frozen/fixed models (e.g. text_encoder, vae).
+  bool cache_frozen = 2;
+  // Max primary training steps retained per (model_key, ckpt_type, rank).
+  uint32 max_keep = 3;
+  // Auto-save interval for cm_sdk.ckpt maybe_save_step (0 = manual/breakpoint only).
+  uint32 save_every_steps = 4;
+  // Hard host RAM ceiling per node in bytes (0 = auto 40% host RAM).
+  uint64 max_ram_bytes = 5;
+  // Buddy backup replicas retained per (model_key, source_rank) (0 = disabled).
+  uint32 max_buddy = 6;
+  // Ring neighbor stride for async buddy replication (default 1).
+  uint32 buddy_stride = 7;
+}
+
+message SetNodeCkptPolicyRequest {
+  NodeCkptPolicy policy = 1;
+}
+
+message SetNodeCkptPolicyReply {
+  bool ok = 1;
+  string error = 2;
+  NodeCkptPolicy policy = 3;
+  uint32 evicted_count = 4;
+  uint64 freed_bytes = 5;
+}
+
 message ListNodeCheckpointsRequest {}
 
 message ListNodeCheckpointsReply {
@@ -1012,6 +1042,7 @@ message ListNodeCheckpointsReply {
   uint64 primary_bytes = 6;
   uint64 buddy_bytes = 7;
   uint64 max_ram_bytes = 8;
+  NodeCkptPolicy policy = 9;
 }
 
 message ClearNodeCheckpointsRequest {

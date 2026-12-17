@@ -8,7 +8,7 @@ Download the latest binaries from **[Releases](https://github.com/findlamp/Clust
 
 ### 1. macOS Client (Apple Silicon)
 
-Download `ClusterManager-0.2.17-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
+Download `ClusterManager-0.2.18-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
 
 ```bash
 xattr -cr /Applications/ClusterManager.app
@@ -17,7 +17,7 @@ xattr -cr /Applications/ClusterManager.app
 ### 2. Linux Server (`x86_64`, Python 3.8+)
 
 ```bash
-pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.17/clustermanager-0.2.17-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.18/clustermanager-0.2.18-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ## Quick Start
@@ -167,6 +167,18 @@ for step in range(restored_step + 1, max_steps):
         elif msg.get("type") == "save":
             # Save as `major` so manual UI snapshots are not evicted by periodic rolling `minor` saves
             ckpt.store_major_checkpoint("train_state", step, build_state())
+```
+
+**Live UI Policy Control & Node-Shared Frozen Models (`text_encoder` / `vae`):**
+In **Debug Panel → RAM Checkpoints → Live Cache Policy**, toggle **Training Checkpoints**, **Frozen Models Cache**, **Keep Checkpoints**, **Save Every (steps)**, **Max RAM / Node**, and **Buddy Replicas** live across all nodes without restarting:
+
+```python
+# Frozen models (1 shared RAM copy per physical node for all 8 GPUs)
+ckpt.load_or_cache_fixed("text_encoder", target=text_encoder, loader_fn=load_te, shared=True)
+ckpt.load_or_cache_fixed("vae", target=vae, loader_fn=load_vae, shared=True)
+
+# Training loop (Rank-0 broadcasts live UI policy to all ranks; zero overhead when OFF)
+ckpt.maybe_save_step("main", step, lambda: {"model": model.state_dict(), "optimizer": optimizer.state_dict()})
 ```
 
 **Pause & Save at Any Arbitrary Step:**
