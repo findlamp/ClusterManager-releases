@@ -119,7 +119,10 @@ Under **Debug Panel**, two new tabs provide cluster-side fault tolerance and fas
   - **Ring Buddy Async Replication** (`--ckpt-max-buddy=1`, `--ckpt-buddy-stride=1`, `--ckpt-max-ram-gb=0` auto 40% host RAM ceiling): unique shards (`replica_size == 1`) are streamed asynchronously in the background to `(rank + stride) % world_size` so a single-node reboot heals directly from surviving peers' RAM (auto via Guard or one-click **Heal** in UI).
   - **Debug-Gated Breakpoint Load**: in **Debug Panel → RAM Checkpoints**, the `Load` and `Save` buttons unlock only when the top toolbar **Debug** toggle is lit.
 
-### Runtime Integration Example (Pre-BOS Stop → RAM Recovery → BOS Fallback)
+### User Integration Guide (What to Change in Training Code)
+
+- **Only using Training Guard (Fail-Fast cleanup + Auto-Restart)?** **Zero training code changes needed** — enable it directly in **Debug Panel → Training Guard** (it kills lingering/background GPU processes via `KillToIdle` and restarts with your existing BOS/disk resume script).
+- **Want RAM Checkpoints (fast rollback / restart) or Frozen Model Caching (`text_encoder` / `vae`)?** Add the 4 marked blocks below once to your training script; afterwards, **everything is toggled and tuned live from the UI without modifying code or restarting training**:
 
 ```python
 import os
@@ -128,11 +131,38 @@ import torch.distributed as dist
 from cm_sdk import dbg
 from cm_sdk.ckpt import TorchDistributedCkptClient
 
+# [1] Initialize once at startup (safe no-op outside ClusterManager)
 dbg.init(enabled=os.environ.get("CM_DBG_ENABLED", "0") == "1")
-ckpt = TorchDistributedCkptClient(max_major_ckpt=2, max_minor_ckpt=5, buddy_replication="auto")
+ckpt = TorchDistributedCkptClient(
+    max_major_ckpt=2,          # manual/breakpoint snapshots
+    max_minor_ckpt=3,          # default fallback; overridden live by UI "Keep Checkpoints"
+    buddy_replication="auto",  # async ring-buddy backup when replica_size == 1
+)
+
+# [2] Frozen / read-only models (text_encoder, vae, etc.)
+#     Controlled live by UI "Frozen Models Cache" toggle:
+#     - OFF: calls loader_fn() directly with zero RAM cache overhead.
+#     - ON : caches 1 shared copy per physical node (all 8 GPUs read concurrently on restart, saving 8x RAM).
+ckpt.load_or_cache_fixed(
+    "text_encoder",
+    target=text_encoder,
+    loader_fn=lambda: load_text_encoder_from_bos_or_disk(),
+    shared=True,
+)
+ckpt.load_or_cache_fixed(
+    "vae",
+    target=vae,
+    loader_fn=lambda: load_vae_from_bos_or_disk(),
+    shared=True,
+)
 
 def build_state():
-    return {"model": model.state_dict(), "optimizer": optimizer.state_dict()}
+    # Arbitrary nested dict/list/tuple of tensors, DTensors, optimizer states, scalars, bytes
+    return {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+    }
 
 def all_ranks_have_step(local_step: int | None) -> int:
     val = -1 if local_step is None else int(local_step)
@@ -143,47 +173,49 @@ def all_ranks_have_step(local_step: int | None) -> int:
     dist.all_reduce(t, op=dist.ReduceOp.MIN)
     return int(t.item())
 
-# 1. Right before BOS / PFS checkpoint loading
+# [3] Startup resume: Pre-BOS breakpoint -> RAM recovery -> BOS/disk fallback
 restored_step = None
 if ckpt.is_available():
-    msg = dbg.breakpoint("before_bos_load")  # no-op when Debug button is OFF
+    msg = dbg.breakpoint("before_bos_load")  # no-op when toolbar Debug toggle is OFF
     req_step = msg["data"].get("step") if isinstance(msg, dict) and msg.get("type") == "load_item" else None
     common = all_ranks_have_step(req_step if req_step is not None else ckpt.latest_train_step("train_state"))
     if common >= 0:
         restored_step = ckpt.load_train_checkpoint("train_state", common, build_state(), strict=True)
 
 if restored_step is None:
-    restored_step = load_latest_from_bos_or_pfs(model, optimizer)
+    restored_step = load_latest_from_bos_or_pfs(model, optimizer, scheduler)
 
-# 2. Training loop: periodic RAM save + live Debug rollback
+# [4] Training loop: UI-controlled periodic RAM save + arbitrary-step Debug Pause/Save/Load
 for step in range(restored_step + 1, max_steps):
     train_one_step(...)
-    if ckpt.is_available() and step % save_ram_every == 0:
-        ckpt.store_minor_checkpoint("train_state", step, build_state())
+
+    # Rank 0 reads the live UI policy (enabled / save_every_steps / max_keep) and broadcasts
+    # the exact decision to all ranks (zero NCCL deadlock risk; lambda is skipped when OFF).
+    ckpt.maybe_save_step("train_state", step, build_state)
+
     msg = dbg.breakpoint("train_step")
     if isinstance(msg, dict) and ckpt.is_available():
         if msg.get("type") == "load_item":
             step = ckpt.load_train_checkpoint(msg["data"]["name"], msg["data"]["step"], build_state(), strict=True)
         elif msg.get("type") == "save":
-            # Save as `major` so manual UI snapshots are not evicted by periodic rolling `minor` saves
+            # Force-save a `major` snapshot even when periodic Training Checkpoints switch is OFF
             ckpt.store_major_checkpoint("train_state", step, build_state())
 ```
 
-**Live UI Policy Control & Node-Shared Frozen Models (`text_encoder` / `vae`):**
-In **Debug Panel → RAM Checkpoints → Live Cache Policy**, toggle **Training Checkpoints**, **Frozen Models Cache**, **Keep Checkpoints**, **Save Every (steps)**, **Max RAM / Node**, and **Buddy Replicas** live across all nodes without restarting:
+### Live Frontend Controls (**Debug Panel → RAM Checkpoints → Live Cache Policy**)
 
-```python
-# Frozen models (1 shared RAM copy per physical node for all 8 GPUs)
-ckpt.load_or_cache_fixed("text_encoder", target=text_encoder, loader_fn=load_te, shared=True)
-ckpt.load_or_cache_fixed("vae", target=vae, loader_fn=load_vae, shared=True)
-
-# Training loop (Rank-0 broadcasts live UI policy to all ranks; zero overhead when OFF)
-ckpt.maybe_save_step("main", step, lambda: {"model": model.state_dict(), "optimizer": optimizer.state_dict()})
-```
+| Control | What it does (live across all nodes, zero restart) |
+|---|---|
+| **Training Checkpoints** (`ON / OFF`) | Master switch for `ckpt.maybe_save_step(...)`. When `OFF`, `build_state()` is never invoked (zero GPU/CPU/SHM overhead). |
+| **Frozen Models Cache** (`ON / OFF`) | Independent switch for `ckpt.load_or_cache_fixed(...)` (`text_encoder`, `vae`). Can be left `ON` for 1s restarts even while Training Checkpoints is `OFF`. |
+| **Keep Checkpoints** (`1–100`) | Rolling primary steps kept per model. Lowering it immediately evicts excess old steps to free host RAM (never evicts `fixed` frozen models). |
+| **Save Every (steps)** (`0 = manual`) | Auto-save interval for `maybe_save_step`. Set `0` to only save manually via Debug **`Save`**, or lower it temporarily (e.g. `5` or `10`) when loss spikes. |
+| **Max RAM / Node (GiB)** (`0 = Auto 40%`) | Per-node hard RAM ceiling. Eviction order: `buddy` → oldest `minor` → oldest `major` → `fixed` last. |
+| **Buddy Replicas** (`0 = Off`, `1–16`) | Async ring backup copies on neighbor nodes for single-node reboot recovery. Setting `0` immediately drops existing buddy copies to halve RAM usage. |
 
 **Pause & Save at Any Arbitrary Step:**
 1. Click the toolbar **Debug toggle (bug icon)** mid-training — Rank 0 broadcasts the state so every rank pauses in lockstep on the exact same `step`.
-2. Open **Debug Panel → RAM Checkpoints** and click **`Save`** (unlocked while Debug is active) — all ranks receive `{"type": "save", "data": None}` and save a `major` snapshot into host RAM (and optionally to BOS/PFS).
+2. Open **Debug Panel → RAM Checkpoints** and click **`Save`** (unlocked while Debug is active) — all ranks receive `{"type": "save", "data": None}` and save a `major` snapshot into host RAM (even if periodic auto-save is OFF).
 3. Turn the **Debug toggle** off to release all ranks and continue full-speed training; any saved step can be hot-loaded later via **`Load`** when Debug is active.
 
 ## Multi-Node Clock Sync & Trace Alignment
