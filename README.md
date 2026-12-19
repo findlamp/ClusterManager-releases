@@ -8,7 +8,7 @@ Download the latest binaries from **[Releases](https://github.com/findlamp/Clust
 
 ### 1. macOS Client (Apple Silicon)
 
-Download `ClusterManager-0.2.20-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
+Download `ClusterManager-0.2.21-arm64.dmg` from [Releases](https://github.com/findlamp/ClusterManager-releases/releases/latest), drag `ClusterManager.app` into `/Applications`, then run once before first launch:
 
 ```bash
 xattr -cr /Applications/ClusterManager.app
@@ -17,13 +17,13 @@ xattr -cr /Applications/ClusterManager.app
 ### 2. Linux Server & SDK Wheel (`x86_64`, Python 3.8+)
 
 ```bash
-pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.20/clustermanager-0.2.20-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.21/clustermanager-0.2.21-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 ```
 
 ### 3. macOS Server & SDK Wheel (Apple Silicon `arm64`, macOS 12+, Python 3.8+)
 
 ```bash
-pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.20/clustermanager-0.2.20-py3-none-macosx_12_0_arm64.whl
+pip install https://github.com/findlamp/ClusterManager-releases/releases/download/v0.2.21/clustermanager-0.2.21-py3-none-macosx_12_0_arm64.whl
 ```
 
 ## Quick Start
